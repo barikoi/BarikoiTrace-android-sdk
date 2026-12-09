@@ -25,3 +25,4 @@ src/main/res/values/barikoi_config.xml
 /.idea/vcs.xml
 /barikoitrace/build
 /.kotlin
+/.claude

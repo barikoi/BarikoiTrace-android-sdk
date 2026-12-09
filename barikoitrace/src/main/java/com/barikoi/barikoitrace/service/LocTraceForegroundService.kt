@@ -115,37 +115,48 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
     // --- LocationUpdateListener ---
 
     override fun onLocationReceived(location: Location) {
-        val traceMode = dataStore.getTraceMode() ?: return
+        val receivedAtMs = System.currentTimeMillis()
+        val ageMs = receivedAtMs - location.time
 
-        // Check time window
+        fun logFix(outcome: String) {
+            logger.d(
+                "Location update $outcome fixTimeMs=${location.time} receivedAtMs=$receivedAtMs " +
+                    "ageMs=$ageMs accuracyM=${location.accuracy}"
+            )
+        }
+
+        val traceMode = dataStore.getTraceMode()
+
         if (!traceMode.isWithinTrackingWindow(LocalTime.now())) {
+            logFix("rejected reason=outside_tracking_window")
             serviceScope.launch { dataStore.setSdkTracking(false) }
             stopSelf()
             return
         }
 
-        // Check location staleness (reject locations older than 10 seconds)
-        if (System.currentTimeMillis() - location.time > 10000) {
+        if (ageMs > 10_000) {
+            logFix("rejected reason=stale maxAgeMs=10000")
             return
         }
 
-        // Mock detection
         if (SystemSettingsManager.checkIfMockProvider(this, location)) {
+            logFix("rejected reason=mock_location")
             logger.w("Mock location detected")
             return
         }
 
-        // Validate accuracy
         val traceModeAccuracy = traceMode.accuracyFilter
         if (location.accuracy > traceModeAccuracy.toFloat()) {
+            logFix("rejected reason=poor_accuracy maxAccuracyM=$traceModeAccuracy")
             return
         }
 
         if (location.accuracy < 0) {
+            logFix("rejected reason=invalid_accuracy")
             return
         }
 
-        logger.d("Location update accepted")
+        logFix("accepted")
 
         lastLocation = location
 
