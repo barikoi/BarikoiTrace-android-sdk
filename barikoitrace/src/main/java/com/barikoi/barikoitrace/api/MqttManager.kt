@@ -10,6 +10,8 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import info.mqtt.android.service.Ack
 import info.mqtt.android.service.MqttAndroidClient
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.IMqttToken
@@ -18,6 +20,7 @@ import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttException
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MqttDefaultFilePersistence
+import kotlin.coroutines.resume
 
 class MqttManager(
     private val context: Context,
@@ -28,8 +31,8 @@ class MqttManager(
     private val uuid: String,
     private val callback: MqttStatusCallback? = null,
     private var userName: String? = null,
-    // Required now — was a hardcoded companion-object constant
-    // ("rilus"/"r1lu5") shared by every consumer of this library. Caller
+    // Required now — was a hardcoded companion-object constant shared by
+    // every consumer of this library. Caller
     // (LocTraceForegroundService) reads the real per-app/per-environment
     // credentials from TraceDataStore. See BarikoiTrace.initialize()'s doc
     // comment for the migration note on this breaking change.
@@ -75,10 +78,36 @@ class MqttManager(
     private val reconnectIntervalMs = 5000L
     private val handler = Handler(Looper.getMainLooper())
 
+    /** Last time anything was handed to the broker, for the idle heartbeat. */
+    @Volatile
+    private var lastOutboundAt = 0L
+
+    // The pinned paho.mqtt.android 4.4 stops scheduling keepalive PINGREQs
+    // after the first one: Paho calls AlarmPingSender.schedule() from inside
+    // the running PingWorker, and 4.4 skips enqueueing while that unique work
+    // is still RUNNING. With nothing else going out, the broker drops the
+    // client after 1.5x keepAliveInterval and every in-flight QoS1 token fails
+    // with "Connection lost (32109)". Fixed upstream in 4.5.3, which needs a
+    // Kotlin 2.4 / compileSdk 37 toolchain this module isn't on yet. Until
+    // then, any small packet resets the broker's keepalive timer, so send one
+    // whenever the connection has been quiet for HEARTBEAT_INTERVAL_MS.
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            val client = mqttClient
+            if (client != null && isConnected &&
+                System.currentTimeMillis() - lastOutboundAt >= HEARTBEAT_INTERVAL_MS
+            ) {
+                sendHeartbeat(client)
+            }
+            handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+        }
+    }
+
     private val mqttCallback = object : MqttCallbackExtended {
         override fun connectComplete(reconnect: Boolean, serverURI: String?) {
             isConnected = true
             isConnecting = false
+            startHeartbeat()
             Log.i(tag, "Connected to MQTT broker")
             callback?.onConnectionStatusChanged(true, if (reconnect) "reconnected" else "connected")
         }
@@ -86,6 +115,7 @@ class MqttManager(
         override fun connectionLost(cause: Throwable?) {
             isConnected = false
             isConnecting = false
+            handler.removeCallbacks(heartbeat)
             Log.e(tag, "Connection lost", cause)
             callback?.onConnectionStatusChanged(false, "Connection lost: ${cause?.message ?: "Unknown"}")
             scheduleReconnect()
@@ -124,6 +154,7 @@ class MqttManager(
 
         if (client.isConnected) {
             isConnected = true
+            startHeartbeat()
             callback?.onConnectionStatusChanged(true, "already connected")
             return
         }
@@ -140,6 +171,7 @@ class MqttManager(
                 isConnected = true
                 isConnecting = false
                 reconnectAttempts = 0
+                startHeartbeat()
                 Log.i(tag, "Connected to MQTT broker")
                 callback?.onConnectionStatusChanged(true, "Connected")
             }
@@ -202,6 +234,27 @@ class MqttManager(
             }
             userName = mqttUsername
             password = mqttPassword.toCharArray()
+        }
+    }
+
+    private fun startHeartbeat() {
+        lastOutboundAt = System.currentTimeMillis()
+        handler.removeCallbacks(heartbeat)
+        handler.postDelayed(heartbeat, HEARTBEAT_INTERVAL_MS)
+    }
+
+    private fun sendHeartbeat(client: MqttAndroidClient) {
+        try {
+            // QoS 0, not retained, on the topic the LWT already uses, so a
+            // broker ACL that allows the will also allows this.
+            val message = MqttMessage("online".toByteArray()).apply {
+                qos = 0
+                isRetained = false
+            }
+            client.publish("device/$deviceId/status", message)
+            lastOutboundAt = System.currentTimeMillis()
+        } catch (e: Exception) {
+            Log.w(tag, "Heartbeat publish failed", e)
         }
     }
 
@@ -268,6 +321,42 @@ class MqttManager(
         publishMessage(channelTopic, json.toString(), 1, false)
     }
 
+    /**
+     * Publishes one queued offline row and suspends until the broker has
+     * acknowledged it (PUBACK for QoS 1). Returns false if it was refused
+     * locally (e.g. 32202 "Too many publishes in progress"), the connection
+     * dropped, or no answer came within [timeoutMs]. The offline flush deletes
+     * a row only when this returns true.
+     */
+    suspend fun publishLocationJsonAwait(json: JsonObject, timeoutMs: Long = PUBLISH_ACK_TIMEOUT_MS): Boolean {
+        val client = mqttClient
+        if (client == null || !isConnected) return false
+        val message = MqttMessage(json.toString().toByteArray()).apply {
+            qos = 1
+            isRetained = false
+        }
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    lastOutboundAt = System.currentTimeMillis()
+                    client.publish(channelTopic, message, null, object : IMqttActionListener {
+                        override fun onSuccess(asyncActionToken: IMqttToken?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
+                            Log.w(tag, "Offline row not delivered", exception)
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    })
+                } catch (e: Exception) {
+                    Log.w(tag, "Offline row publish threw", e)
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+        } ?: false
+    }
+
     fun publishOfflineBatch(jsonArray: JsonArray) {
         Log.d(tag, "Publishing offline batch: $jsonArray")
         publishMessage(channelTopic, jsonArray.toString(), 1, false)
@@ -280,6 +369,7 @@ class MqttManager(
                 this.qos = qos
                 isRetained = retained
             }
+            lastOutboundAt = System.currentTimeMillis()
             client.publish(topic, message, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
                     Log.d(tag, "Published to topic: $topic")
@@ -335,5 +425,10 @@ class MqttManager(
          * broker ACL that authorizes by client id has to allow both.
          */
         const val DEFAULT_CLIENT_ID_PREFIX = "AndroidClient-"
+
+        /** Under half of keepAliveInterval (60s), so the broker never sees 90s of silence. */
+        internal const val HEARTBEAT_INTERVAL_MS = 25_000L
+
+        internal const val PUBLISH_ACK_TIMEOUT_MS = 30_000L
     }
 }

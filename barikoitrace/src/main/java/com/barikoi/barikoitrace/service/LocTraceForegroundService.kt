@@ -29,6 +29,9 @@ import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import java.time.LocalTime
 
@@ -38,6 +41,10 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
         private const val TAG = "LocTraceService"
         private const val CHANNEL_ID = "BarikoiTrace"
         private const val NOTIFICATION_ID = 1
+
+        // Offline rows published concurrently. Kept under Paho's default
+        // max in-flight (10) so live fixes and the heartbeat still fit.
+        private const val FLUSH_WINDOW = 5
         const val ACTION_UPDATE_USER_NAME = "com.barikoi.barikoitrace.action.UPDATE_USER_NAME"
         const val ACTION_TRACE_MODE_CHANGED = "com.barikoi.barikoitrace.action.TRACE_MODE_CHANGED"
     }
@@ -414,30 +421,52 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
                     val batch = dao.getBatch()
                     if (batch.isEmpty()) break
 
-                    for (entity in batch) {
-                        try {
-                            val locJson = JsonParser.parseString(entity.json).asJsonObject
-                            locJson.addProperty("user_id", userId)
-                            // Backfill company_id/user_name for rows queued
-                            // before this fix that don't already carry them
-                            // (fresh writes already include both — see
-                            // onLocationReceived's offline branch above).
-                            if (!locJson.has("company_id")) {
-                                user?.companyId?.takeIf { it.isNotBlank() }?.let { locJson.addProperty("company_id", it) }
-                            }
-                            if (!locJson.has("user_name")) {
-                                user?.name?.takeIf { it.isNotBlank() }?.let { locJson.addProperty("user_name", it) }
-                            }
-                            mqtt.publishLocationJson(locJson)
-                        } catch (_: Exception) {}
+                    // Rows are published a few at a time and each one is
+                    // awaited. The old loop fired all 100 QoS 1 publishes at
+                    // once against Paho's default max in-flight of 10, so
+                    // rows 11-100 failed with 32202 "Too many publishes in
+                    // progress" and were then deleted with the rest of the
+                    // batch. Now a row is deleted only once the broker has
+                    // acknowledged it; anything else stays queued.
+                    val deliveredIds = mutableListOf<Int>()
+                    var windowFailed = false
+                    for (window in batch.chunked(FLUSH_WINDOW)) {
+                        val results = coroutineScope {
+                            window.map { entity ->
+                                async {
+                                    val locJson = try {
+                                        JsonParser.parseString(entity.json).asJsonObject
+                                    } catch (_: Exception) {
+                                        // Unparseable row can never be sent;
+                                        // drop it so it can't block the queue.
+                                        return@async entity.id to true
+                                    }
+                                    locJson.addProperty("user_id", userId)
+                                    // Backfill company_id/user_name for rows queued
+                                    // before this fix that don't already carry them
+                                    // (fresh writes already include both — see
+                                    // onLocationReceived's offline branch above).
+                                    if (!locJson.has("company_id")) {
+                                        user?.companyId?.takeIf { it.isNotBlank() }?.let { locJson.addProperty("company_id", it) }
+                                    }
+                                    if (!locJson.has("user_name")) {
+                                        user?.name?.takeIf { it.isNotBlank() }?.let { locJson.addProperty("user_name", it) }
+                                    }
+                                    entity.id to mqtt.publishLocationJsonAwait(locJson)
+                                }
+                            }.awaitAll()
+                        }
+                        results.filter { it.second }.mapTo(deliveredIds) { it.first }
+                        if (results.any { !it.second }) {
+                            windowFailed = true
+                            break
+                        }
                     }
 
-                    // Checked before the delete: a link that dropped mid-batch
-                    // means those publishes went nowhere, and deleting first
-                    // would discard them.
-                    if (!mqtt.isConnected()) break
-
-                    dao.deleteBatch()
+                    if (deliveredIds.isNotEmpty()) dao.deleteByIds(deliveredIds)
+                    // A failed row usually means the link dropped; stop and
+                    // let the next connect retry what is left.
+                    if (windowFailed || !mqtt.isConnected()) break
 
                     val afterDelete = dao.getCount()
                     // Stall guard: a delete that frees nothing would otherwise
