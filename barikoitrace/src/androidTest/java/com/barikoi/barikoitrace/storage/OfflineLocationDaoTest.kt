@@ -1,18 +1,43 @@
 package com.barikoi.barikoitrace.storage
 
+import android.app.Activity
 import androidx.room.Room
 import androidx.room.withTransaction
+import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.AfterClass
 import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 
+class RoomTestActivity : Activity()
+
 @RunWith(AndroidJUnit4::class)
 class OfflineLocationDaoTest {
+
+    companion object {
+        // TECNO KM4 hibernates headless instrumentation after about five seconds.
+        // Keep one activity resumed for the suite, including slow fixture inserts.
+        private var scenario: ActivityScenario<RoomTestActivity>? = null
+
+        @BeforeClass
+        @JvmStatic
+        fun startHost() {
+            scenario = ActivityScenario.launch(RoomTestActivity::class.java)
+        }
+
+        @AfterClass
+        @JvmStatic
+        fun closeHost() {
+            scenario?.close()
+            scenario = null
+        }
+    }
 
     private lateinit var db: OfflineLocationDb
     private lateinit var dao: OfflineLocationDao
