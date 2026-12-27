@@ -7,25 +7,27 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import com.barikoi.barikoitrace.model.TraceUser
 import com.barikoi.barikoitrace.util.TraceLogger
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import info.mqtt.android.service.Ack
 import info.mqtt.android.service.MqttAndroidClient
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.IMqttToken
 import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
-import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.MqttException
+import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MqttDefaultFilePersistence
-import kotlin.time.Duration.Companion.milliseconds
 
 class MqttManager(
     private val context: Context,
@@ -38,6 +40,7 @@ class MqttManager(
     userName: String? = null
 ) {
     private companion object {
+        const val HEARTBEAT_INTERVAL_MS = 25_000L
         const val MQTT_USERNAME = "rilus"
         const val MQTT_PASSWORD = "r1lu5"
     }
@@ -53,6 +56,9 @@ class MqttManager(
     private val clientId = "AndroidClient-$userId-$uuid"
     private val deviceId = userId
     private val channelTopic = "company/$companyId/$groupId/$userId/location"
+    // A temporary queue drain must not change the device's tracking presence.
+    internal var reportPresence = true
+    private val statusTopic = "device/$deviceId/status"
 
     private var mqttClient: MqttAndroidClient? = null
     @Volatile private var isConnected = false
@@ -61,6 +67,25 @@ class MqttManager(
     private var reconnectAttempts = 0
     private val reconnectIntervalMs = 5000L
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var lastOutboundAt = 0L
+
+    // Paho Android 4.4 can stop scheduling keepalive pings after the first one.
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            if (destroyed || !isConnected) return
+            val remainingMs = HEARTBEAT_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastOutboundAt)
+            if (remainingMs > 0) {
+                handler.postDelayed(this, remainingMs)
+                return
+            }
+            try {
+                publishMessage(statusTopic, "online", qos = 0, retained = false)
+            } catch (e: Exception) {
+                logger.w("MQTT heartbeat publish failed", e)
+            }
+            handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+        }
+    }
     private var reconnectScheduled = false
     private var retryAfterNetworkChange = false
     private var clientGeneration = 0
@@ -106,6 +131,7 @@ class MqttManager(
                 if (!destroyed && validatedNetwork == network) {
                     validatedNetwork = null
                     isConnected = false
+                    handler.removeCallbacks(heartbeat)
                     callback?.onConnectionStatusChanged(false, "Network unavailable")
                     // Retire a connected socket bound to the old network. An in-flight
                     // connect is allowed to finish/fail, avoiding competing connects.
@@ -223,8 +249,21 @@ class MqttManager(
         handler.removeCallbacks(reconnectTask)
         handler.removeCallbacks(connectionTimeoutTask)
         if (!wasConnected) {
+            lastOutboundAt = SystemClock.elapsedRealtime()
+            if (reportPresence) {
+                publishPresence("online")
+                handler.postDelayed(heartbeat, HEARTBEAT_INTERVAL_MS)
+            }
             logger.i("Connected to MQTT broker")
             callback?.onConnectionStatusChanged(true, message)
+        }
+    }
+
+    private fun publishPresence(value: String) {
+        try {
+            publishMessage(statusTopic, value, qos = 1, retained = true)
+        } catch (e: Exception) {
+            logger.w("MQTT presence publish failed", e)
         }
     }
 
@@ -236,6 +275,7 @@ class MqttManager(
         }
         isConnected = false
         isConnecting = false
+        handler.removeCallbacks(heartbeat)
         handler.removeCallbacks(connectionTimeoutTask)
         val reason = (error as? MqttException)?.reasonCode
         val cause = error?.cause?.javaClass?.simpleName ?: error?.javaClass?.simpleName ?: "Unknown"
@@ -255,11 +295,11 @@ class MqttManager(
             // One SDK-owned retry loop handles initial failures and network recovery.
             isAutomaticReconnect = false
             connectionTimeout = 15
-            isCleanSession = false
+            isCleanSession = !reportPresence
             keepAliveInterval = 60
             serverURIs = arrayOf(this@MqttManager.serverUri)
             try {
-                setWill("device/$deviceId/status", "offline".toByteArray(), 1, true)
+                if (reportPresence) setWill(statusTopic, "offline".toByteArray(), 1, true)
             } catch (e: Exception) {
                 logger.e("Error setting LWT", e)
             }
@@ -292,26 +332,9 @@ class MqttManager(
         location: Location,
         tripId: String? = null,
         tripStatus: String = "active"
-    ): JsonObject {
-        return JsonObject().apply {
-            addProperty("latitude", location.latitude)
-            addProperty("longitude", location.longitude)
-            addProperty("gpx_time", location.time)
-            addProperty("user_id", deviceId)
-            addProperty("company_id", companyId)
-            addProperty("speed", location.speed)
-            addProperty("bearing", location.bearing)
-            addProperty("altitude", location.altitude)
-            addProperty("accuracy", location.accuracy)
-            userName?.takeIf { it.isNotBlank() }?.let {
-                addProperty("user_name", it)
-            }
-            tripId?.let {
-                addProperty("trip_id", it)
-                addProperty("trip_status", tripStatus)
-            }
-        }
-    }
+    ): JsonObject = locationPayload(
+        location, TraceUser(deviceId, name = userName, companyId = companyId), tripId, tripStatus
+    )
 
     fun updateUserName(name: String?) {
         userName = name
@@ -373,6 +396,7 @@ class MqttManager(
                     listener?.onFailure(asyncActionToken, exception)
                 }
             })
+            lastOutboundAt = SystemClock.elapsedRealtime()
         } else {
             logger.w("Cannot publish - not connected")
             listener?.onFailure(null, IllegalStateException("MQTT not connected"))
@@ -385,6 +409,7 @@ class MqttManager(
     fun destroy() {
         onMain {
             if (destroyed) return@onMain
+            if (reportPresence && isConnected()) publishPresence("offline")
             destroyed = true
             handler.removeCallbacksAndMessages(null)
             reconnectScheduled = false
@@ -398,6 +423,7 @@ class MqttManager(
     }
 
     private fun releaseClient(quiesceMs: Long) {
+        handler.removeCallbacks(heartbeat)
         val client = mqttClient
         mqttClient = null
         isConnected = false
@@ -418,4 +444,5 @@ class MqttManager(
             runCatching { client.unregisterResources() }
         }
     }
+
 }
