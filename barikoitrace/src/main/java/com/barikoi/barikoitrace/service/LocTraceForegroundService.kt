@@ -12,23 +12,28 @@ import android.location.Location
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
-import com.barikoi.barikoitrace.util.TraceLogger
 import com.barikoi.barikoitrace.R
 import com.barikoi.barikoitrace.api.ApiRoutes
 import com.barikoi.barikoitrace.api.MqttManager
+import com.barikoi.barikoitrace.api.locationPayload
 import com.barikoi.barikoitrace.location.LocationEngine
 import com.barikoi.barikoitrace.location.LocationUpdateListener
 import com.barikoi.barikoitrace.model.TraceError
 import com.barikoi.barikoitrace.storage.OfflineLocationEntity
 import com.barikoi.barikoitrace.storage.TraceDataStore
-import com.barikoi.barikoitrace.util.DateTimeUtils
 import com.barikoi.barikoitrace.util.SystemSettingsManager
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import com.barikoi.barikoitrace.util.TraceLogger
+import com.google.gson.JsonObject
+import java.lang.ref.WeakReference
 import java.time.LocalTime
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 class LocTraceForegroundService : Service(), LocationUpdateListener {
 
@@ -36,6 +41,14 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
         private const val TAG = "LocTraceService"
         private const val CHANNEL_ID = "BarikoiTrace"
         private const val NOTIFICATION_ID = 1
+        @Volatile private var active = WeakReference<LocTraceForegroundService>(null)
+
+        internal fun finishSession() {
+            active.get()?.finishTracking()
+        }
+
+        internal val startup = ForegroundServiceStartup()
+        internal const val ACTION_START_TRACKING = "com.barikoi.barikoitrace.action.START_TRACKING"
         const val ACTION_UPDATE_USER_NAME = "com.barikoi.barikoitrace.action.UPDATE_USER_NAME"
         const val ACTION_TRACE_MODE_CHANGED = "com.barikoi.barikoitrace.action.TRACE_MODE_CHANGED"
     }
@@ -47,18 +60,29 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
     private lateinit var offlineDb: com.barikoi.barikoitrace.storage.OfflineLocationDb
     private var mqttManager: MqttManager? = null
     private var connectionToken: Any? = null
-    private var lastLocation: Location? = null
+    private var lastTripFix: JsonObject? = null
+    private var pendingWrite: Job? = null
+    private var finished = false
+    private var directCompletion: Job? = null
+    private var mqttUserId: String? = null
     private var foregroundStartFailed = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        active = WeakReference(this)
         ensureForegroundStarted()
     }
 
+    @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!ensureForegroundStarted()) return START_NOT_STICKY
+
+        // Only the manager's start command can consume its pending stop.
+        if (intent?.action == ACTION_START_TRACKING && startup.onPromoted { stopSelf() }) {
+            return START_NOT_STICKY
+        }
 
         if (intent?.action == ACTION_UPDATE_USER_NAME) {
             handleUpdateUserName()
@@ -71,6 +95,7 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
         }
 
         try {
+            finished = false
             dataStore = TraceDataStore(this)
             // Reuse the engine so it can remove its previous callback before restarting.
             if (!::locationEngine.isInitialized) locationEngine = LocationEngine(this)
@@ -85,9 +110,7 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
                 initializeMqtt(mqttUrl, user.userId, uuid, user.companyId ?: "", user.group ?: "", user.name)
             }
 
-            if (traceMode != null) {
-                locationEngine.startLocationUpdates(traceMode, this)
-            }
+            locationEngine.startLocationUpdates(traceMode, this)
         } catch (e: Exception) {
             logger.e("Error starting service", e)
         }
@@ -95,18 +118,46 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
         return START_STICKY
     }
 
-    override fun onDestroy() {
-        TraceConnectionState.clear(connectionToken)
-        // Send final location with trip_status "completed" before tearing down MQTT
-        val tripId = if (::dataStore.isInitialized) dataStore.getLocalTripId() else null
-        if (tripId != null) {
-            val location = lastLocation
-            if (location != null && mqttManager?.isConnected() == true) {
-                mqttManager?.publishLocation(location, tripId, "completed")
+    @Synchronized
+    private fun finishTracking() {
+        if (finished || !::dataStore.isInitialized || !::offlineDb.isInitialized) return
+        finished = true
+        val completion = lastTripFix?.takeIf {
+            it["trip_id"].asString == dataStore.getLocalTripId() &&
+                it["user_id"]?.asString == dataStore.getUserId()
+        }?.apply { addProperty("trip_status", "completed") }
+        lastTripFix = null
+        val mqtt = mqttManager
+        if (!dataStore.isOfflineTracking() && completion != null && mqtt?.isConnected() == true) {
+            // Respect the storage opt-out, but give QoS 1 time to finish before disconnect.
+            directCompletion = serviceScope.launch {
+                try {
+                    mqtt.publishLocationJsonAndAwaitDelivery(completion)
+                } catch (e: Exception) {
+                    logger.w("Trip completion was not confirmed", e)
+                }
             }
-            serviceScope.launch { dataStore.clearLocalTrip() }
         }
-        mqttManager?.destroy()
+        runBlocking {
+            pendingWrite?.join()
+            val dao = offlineDb.locationDao()
+            if (completion != null && dataStore.isOfflineTracking()) {
+                dao.insert(OfflineLocationEntity(json = completion.toString()))
+            }
+            if (dao.getCount() > 0) OfflineUploadWorker.schedule(applicationContext)
+        }
+    }
+
+    @Synchronized
+    override fun onDestroy() {
+        if (active.get() === this) active.clear()
+        TraceConnectionState.clear(connectionToken)
+        // A refresh or a sticky restart keeps its existing trip.
+        if (::dataStore.isInitialized && !dataStore.isSdkTracking()) finishTracking()
+        val client = mqttManager
+        val completion = directCompletion
+        if (completion == null) client?.destroy()
+        else completion.invokeOnCompletion { client?.destroy() }
         mqttManager = null
         if (::locationEngine.isInitialized) locationEngine.stopLocationUpdates()
         super.onDestroy()
@@ -114,7 +165,9 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
 
     // --- LocationUpdateListener ---
 
+    @Synchronized
     override fun onLocationReceived(location: Location) {
+        if (finished) return
         val receivedAtMs = System.currentTimeMillis()
         val ageMs = receivedAtMs - location.time
 
@@ -129,7 +182,11 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
 
         if (!traceMode.isWithinTrackingWindow(LocalTime.now())) {
             logFix("rejected reason=outside_tracking_window")
-            serviceScope.launch { dataStore.setSdkTracking(false) }
+            finishTracking()
+            runBlocking {
+                dataStore.setSdkTracking(false)
+                dataStore.clearLocalTrip()
+            }
             stopSelf()
             return
         }
@@ -158,39 +215,33 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
 
         logFix("accepted")
 
-        lastLocation = location
+        val user = dataStore.getUser()
+        if (mqttUserId != null && mqttUserId != user?.userId) return
+        val tripId = dataStore.getLocalTripId()
+        val payload = locationPayload(location, user, tripId)
+        lastTripFix = payload.takeIf { tripId != null }?.deepCopy()
 
         // Broadcast location to in-app subscribers
         if (dataStore.isBroadcasting()) {
             com.barikoi.barikoitrace.LocTraceManager.getInstance(this).broadcastLocation(location)
         }
 
-        // Publish via MQTT, or save offline if not connected
-        if (mqttManager != null && mqttManager!!.isConnected()) {
-            val tripId = dataStore.getLocalTripId()
-            mqttManager?.publishLocation(location, tripId)
-            flushOfflineData()
-        } else if (dataStore.isOfflineTracking()) {
-            serviceScope.launch {
-                if (!dataStore.isOfflineTracking()) return@launch
-                val tripId = dataStore.getLocalTripId()
-                val json = com.google.gson.JsonObject().apply {
-                    addProperty("latitude", location.latitude)
-                    addProperty("longitude", location.longitude)
-                    addProperty("bearing", location.bearing)
-                    addProperty("altitude", location.altitude)
-                    addProperty("gpx_time", DateTimeUtils.getDateTimeLocal(location.time))
-                    addProperty("speed", location.speed)
-                    addProperty("accuracy", location.accuracy)
-                    dataStore.getUserId()?.let { addProperty("user_id", it) }
-                    tripId?.let {
-                        addProperty("trip_id", it)
-                        addProperty("trip_status", "active")
-                    }
-                }
-                offlineDb.locationDao().insert(
-                    OfflineLocationEntity(json = json.toString())
-                )
+        val mqtt = mqttManager
+        if (!dataStore.isOfflineTracking()) {
+            if (mqtt?.isConnected() == true) mqtt.publishLocation(location, tripId)
+            return
+        }
+
+        // Serialize inserts only. Never hold up a later fix waiting for a network ACK.
+        val previous = pendingWrite
+        pendingWrite = serviceScope.launch {
+            previous?.join()
+            if (!dataStore.isOfflineTracking() || dataStore.getUserId() != user?.userId) return@launch
+            try {
+                offlineDb.locationDao().insert(OfflineLocationEntity(json = payload.toString()))
+                if (mqtt?.isConnected() == true) flushOfflineData()
+            } catch (e: Exception) {
+                logger.e("Could not buffer location", e)
             }
         }
     }
@@ -251,6 +302,7 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
         val token = Any()
         connectionToken = token
         TraceConnectionState.bind(token)
+        mqttUserId = userId
         mqttManager = MqttManager(
             this, serverUri, userId, companyId, groupId, uuid,
             callback = object : MqttManager.MqttStatusCallback {
@@ -284,11 +336,18 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
             if (mqtt == null || !mqtt.isConnected()) return@launch
             try {
                 val userId = dataStore.getUserId() ?: return@launch
-                OfflineDataFlusher(dao, mqtt::publishLocationJsonAndAwaitDelivery).flush(userId)
+                OfflineDataFlusher(dao) {
+                    check(mqtt === mqttManager && dataStore.getUserId() == userId)
+                    check(mqttUserId == null || mqttUserId == userId)
+                    mqtt.publishLocationJsonAndAwaitDelivery(it)
+                }.flush(userId)
+            } catch (e: TimeoutCancellationException) {
+                OfflineUploadWorker.schedule(applicationContext)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 logger.e("Auto-sync failed", e)
+                OfflineUploadWorker.schedule(applicationContext)
             }
         }
     }
@@ -302,7 +361,7 @@ class LocTraceForegroundService : Service(), LocationUpdateListener {
             true
         } catch (e: Exception) {
             foregroundStartFailed = true
-            stopSelf()
+            startup.onPromotionFailed { stopSelf() }
             logger.e("Unable to start foreground service", e)
             false
         }
