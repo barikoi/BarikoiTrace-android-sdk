@@ -47,6 +47,8 @@ class LocTraceManagerTest {
 
     @Before
     fun setup() {
+        // ShadowApplication records start requests without delivering service callbacks.
+        LocTraceForegroundService.startup.onPromotionFailed {}
         val context = ApplicationProvider.getApplicationContext<Context>()
         manager = LocTraceManager.getInstance(context)
         dataStore = TraceDataStore(context)
@@ -290,6 +292,41 @@ class LocTraceManagerTest {
         }
         assertThat(shadowApp.nextStoppedService).isNull()
         assertThat(shadowApp.peekNextStartedService()).isNull()
+    }
+
+    @Test
+    fun oldRemoteResponseCannotOverwriteRestartedLocalTracking() = runBlocking {
+        dataStore.setUser(TraceUser("u1", phone = "123"))
+        val started = CompletableDeferred<Unit>()
+        val response = CompletableDeferred<TraceMode>()
+        manager.settingsFetcher = {
+            started.complete(Unit)
+            response.await()
+        }
+        manager.startTracking(TraceMode.ACTIVE, false, TraceModeSource.REMOTE)
+        kotlinx.coroutines.withTimeout(5000) { started.await() }
+        manager.stopTracking()
+        manager.startTracking(TraceMode.PASSIVE)
+        response.complete(TraceMode.ACTIVE)
+        val scope = LocTraceManager::class.java.getDeclaredField("scope")
+            .apply { isAccessible = true }.get(manager) as CoroutineScope
+        scope.coroutineContext[Job]!!.children.toList().joinAll()
+        assertThat(dataStore.isTraceModeFromRemote()).isFalse()
+        assertThat(dataStore.getTraceMode().distanceFilter).isEqualTo(TraceMode.PASSIVE.distanceFilter)
+    }
+
+    @Test
+    fun stopThenStartCreatesFreshTripAndPreservesNewSettings() = runBlocking {
+        dataStore.setUser(TraceUser("u1"))
+        manager.startTracking(TraceMode.ACTIVE, true)
+        val first = manager.getTripId()
+        assertThat(first).isNotNull()
+        manager.stopTracking()
+        manager.startTracking(TraceMode.PASSIVE, true)
+        assertThat(manager.getTripId()).isNotNull()
+        assertThat(manager.getTripId()).isNotEqualTo(first)
+        assertThat(dataStore.isSdkTracking()).isTrue()
+        assertThat(dataStore.getTraceMode().distanceFilter).isEqualTo(TraceMode.PASSIVE.distanceFilter)
     }
 
     @Test
