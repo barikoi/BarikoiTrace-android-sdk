@@ -45,6 +45,28 @@ import org.robolectric.shadows.ShadowService
 class LocTraceForegroundServiceTest {
 
     @Test
+    fun pendingStopPromotesServiceBeforeStoppingIt() {
+        val startup = LocTraceForegroundService.startup
+        startup.onPromotionFailed {}
+        startup.requestStart {}
+        startup.requestStop { error("Stop must wait for foreground promotion") }
+        val controller = Robolectric.buildService(LocTraceForegroundService::class.java).create()
+        try {
+            val service = controller.get()
+            val shadow = Shadows.shadowOf(service)
+            assertThat(shadow.isStoppedBySelf).isFalse()
+
+            val command = Intent(LocTraceForegroundService.ACTION_START_TRACKING)
+            assertThat(service.onStartCommand(command, 0, 1)).isEqualTo(Service.START_NOT_STICKY)
+            assertThat(shadow.lastForegroundNotification).isNotNull()
+            assertThat(shadow.isStoppedBySelf).isTrue()
+        } finally {
+            startup.onPromotionFailed {}
+            controller.destroy()
+        }
+    }
+
+    @Test
     fun disabledOfflineTracking_dropsDisconnectedLocations() {
         assertOfflineStorage(enabled = false)
     }
@@ -64,10 +86,30 @@ class LocTraceForegroundServiceTest {
         assertOfflineStorage(enabled = false, connected = true)
     }
 
-    private fun assertOfflineStorage(enabled: Boolean, remote: Boolean = false, connected: Boolean = false) = runBlocking {
+    @Test
+    fun connectedPublishFailureLeavesDurableRow() {
+        assertOfflineStorage(enabled = true, connected = true)
+    }
+
+    @Test
+    fun confirmedConnectedPublishRemovesRow() {
+        assertOfflineStorage(enabled = true, connected = true, delivered = true)
+    }
+
+    @Test
+    fun stopQueuesOneCompletionBeforeServiceDestruction() {
+        assertOfflineStorage(enabled = true, trip = true)
+    }
+
+    private fun assertOfflineStorage(
+        enabled: Boolean, remote: Boolean = false, connected: Boolean = false, trip: Boolean = false,
+        delivered: Boolean = false
+    ) = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dataStore = TraceDataStore(context)
         dataStore.clearLocalTrip()
+        dataStore.setUser(com.barikoi.barikoitrace.model.TraceUser("u1", name = "Alex", companyId = "c1"))
+        if (trip) dataStore.setLocalTripId("trip1")
         dataStore.setBroadcasting(false)
         dataStore.setTraceMode(TraceMode.ACTIVE)
         if (remote) dataStore.setTraceModeFromRemote(TraceMode.ACTIVE.copy(offline = enabled))
@@ -84,6 +126,10 @@ class LocTraceForegroundServiceTest {
         val mqtt = mockk<MqttManager>(relaxed = true)
         every { mqtt.isConnected() } returns connected
         justRun { mqtt.publishLocation(any(), any(), any()) }
+        io.mockk.coEvery { mqtt.publishLocationJsonAndAwaitDelivery(any()) } coAnswers {
+            assertThat(db.locationDao().getCount()).isEqualTo(1)
+            if (!delivered) throw java.io.IOException("lost")
+        }
         setField("mqttManager", mqtt)
         val scope = LocTraceForegroundService::class.java.getDeclaredField("serviceScope")
             .apply { isAccessible = true }.get(service) as CoroutineScope
@@ -95,9 +141,24 @@ class LocTraceForegroundServiceTest {
                 time = System.currentTimeMillis()
             }
             service.onLocationReceived(location)
-            scope.coroutineContext[Job]!!.children.toList().joinAll()
-            assertThat(db.locationDao().getCount()).isEqualTo(if (enabled && !connected) 1 else 0)
-            verify(exactly = if (connected) 1 else 0) { mqtt.publishLocation(location, any(), any()) }
+            if (trip) com.barikoi.barikoitrace.LocTraceManager.getInstance(context).stopTracking()
+            val jobs = scope.coroutineContext[Job]!!
+            while (jobs.children.any()) jobs.children.toList().joinAll()
+            val rows = db.locationDao().getBatch().map { com.google.gson.JsonParser.parseString(it.json).asJsonObject }
+            assertThat(rows).hasSize(if (trip) 2 else if (enabled && !delivered) 1 else 0)
+            if (trip) {
+                assertThat(rows.map { it["trip_status"].asString }).containsExactly("active", "completed").inOrder()
+                assertThat(rows.last()["trip_id"].asString).isEqualTo("trip1")
+                assertThat(dataStore.getLocalTripId()).isNull()
+            }
+            if (enabled && !delivered) {
+                assertThat(rows.first()["gpx_time"].asJsonPrimitive.isNumber).isTrue()
+                assertThat(rows.first()["gpx_time"].asLong).isEqualTo(location.time)
+                assertThat(rows.first()["company_id"].asString).isEqualTo("c1")
+                assertThat(rows.first()["user_name"].asString).isEqualTo("Alex")
+            }
+            if (connected && enabled) io.mockk.coVerify { mqtt.publishLocationJsonAndAwaitDelivery(any()) }
+            verify(exactly = if (connected && !enabled) 1 else 0) { mqtt.publishLocation(location, any(), any()) }
         } finally {
             controller.destroy()
         }
