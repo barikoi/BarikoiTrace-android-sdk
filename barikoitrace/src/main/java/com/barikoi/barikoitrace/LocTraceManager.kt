@@ -4,22 +4,23 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.location.Location
-import com.barikoi.barikoitrace.util.TraceLogger
 import com.barikoi.barikoitrace.api.ApiRoutes
 import com.barikoi.barikoitrace.api.TraceApiClient
+import com.barikoi.barikoitrace.api.locationPayload
 import com.barikoi.barikoitrace.location.LocationEngine
 import com.barikoi.barikoitrace.model.TraceError
-import com.barikoi.barikoitrace.model.TraceUser
 import com.barikoi.barikoitrace.model.TraceStatus
-import com.barikoi.barikoitrace.service.TraceConnectionState
+import com.barikoi.barikoitrace.model.TraceUser
 import com.barikoi.barikoitrace.service.LocTraceForegroundService
+import com.barikoi.barikoitrace.service.TraceConnectionState
 import com.barikoi.barikoitrace.storage.OfflineLocationDb
 import com.barikoi.barikoitrace.storage.OfflineLocationEntity
 import com.barikoi.barikoitrace.storage.TraceDataStore
-import com.barikoi.barikoitrace.util.DateTimeUtils
 import com.barikoi.barikoitrace.util.NetworkChecker
 import com.barikoi.barikoitrace.util.SystemSettingsManager
-import com.google.gson.JsonObject
+import com.barikoi.barikoitrace.util.TraceLogger
+import java.net.URI
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -30,12 +31,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.net.URI
-import java.util.UUID
 
 class LocTraceManager private constructor(private val context: Context) {
 
@@ -45,6 +44,7 @@ class LocTraceManager private constructor(private val context: Context) {
     private val apiClient = TraceApiClient.getInstance(context)
     private val locationEngine = LocationEngine(context)
     private val offlineDb = OfflineLocationDb.getInstance(context)
+    @Volatile private var trackingGeneration = 0L
     private val initializationLock = Any()
     private val endpointMutex = Mutex()
     @Volatile
@@ -203,7 +203,9 @@ class LocTraceManager private constructor(private val context: Context) {
         return user
     }
 
+    @Synchronized
     fun logout() {
+        trackingGeneration++
         // Wipe user-scoped state before the service tears down so no trailing
         // publishes or leftover data survive (same pattern as startTracking)
         runBlocking {
@@ -264,6 +266,7 @@ class LocTraceManager private constructor(private val context: Context) {
 
     // --- Tracking ---
 
+    @Synchronized
     fun startTracking(
         traceMode: TraceMode,
         withTrip: Boolean = false,
@@ -281,6 +284,7 @@ class LocTraceManager private constructor(private val context: Context) {
             return
         }
 
+        val generation = ++trackingGeneration
         val keepStoredRemote = source == TraceModeSource.REMOTE && dataStore.isTraceModeFromRemote()
 
         // Persist synchronously so the service reads the freshly decided mode, not a stale one
@@ -302,13 +306,19 @@ class LocTraceManager private constructor(private val context: Context) {
         startLocationService()
 
         if (source == TraceModeSource.REMOTE) {
-            scope.launch { fetchAndApplyRemoteSettings() }
+            scope.launch { fetchAndApplyRemoteSettings(generation) }
         }
     }
 
+    @Synchronized
     fun stopTracking() {
-        scope.launch {
+        // Finish local writes before a subsequent start can reuse the trip or mode.
+        // Network delivery is independent of the lifecycle lock.
+        trackingGeneration++
+        LocTraceForegroundService.finishSession()
+        runBlocking {
             dataStore.stopSdkTracking()
+            dataStore.clearLocalTrip()
         }
         stopLocationService()
     }
@@ -349,20 +359,7 @@ class LocTraceManager private constructor(private val context: Context) {
         val location = locationEngine.getCurrentLocation()
         if (!dataStore.isOfflineTracking()) return location
         val tripId = dataStore.getLocalTripId()
-        val json = JsonObject().apply {
-            addProperty("latitude", location.latitude)
-            addProperty("longitude", location.longitude)
-            addProperty("bearing", location.bearing)
-            addProperty("altitude", location.altitude)
-            addProperty("gpx_time", DateTimeUtils.getDateTimeLocal(location.time))
-            addProperty("speed", location.speed)
-            addProperty("accuracy", location.accuracy)
-            dataStore.getUserId()?.let { addProperty("user_id", it) }
-            tripId?.let {
-                addProperty("trip_id", it)
-                addProperty("trip_status", "active")
-            }
-        }
+        val json = locationPayload(location, dataStore.getUser(), tripId)
         offlineDb.locationDao().insert(OfflineLocationEntity(json = json.toString()))
         return location
     }
@@ -379,25 +376,30 @@ class LocTraceManager private constructor(private val context: Context) {
         val user = dataStore.getUser()
         if (user == null || user.phone.isNullOrBlank()) throw Exception(TraceError.noUserError().message)
 
+        val generation = trackingGeneration
         val mode = settingsFetcher(user.phone)
         if (dataStore.getTraceModeSource() == TraceModeSource.REMOTE) {
-            dataStore.setTraceModeFromRemote(mode)
-            if (isServiceRunning()) sendTraceModeChangedIntent()
+            applyRemoteMode(generation, user.userId, mode)
         }
         return mode
     }
 
-    internal suspend fun fetchAndApplyRemoteSettings() {
+    @Synchronized
+    private fun applyRemoteMode(generation: Long, userId: String, mode: TraceMode) {
+        if (generation != trackingGeneration || userId != dataStore.getUserId()) return
+        runBlocking { dataStore.setTraceModeFromRemote(mode) }
+        if (isServiceRunning()) sendTraceModeChangedIntent()
+    }
+
+    internal suspend fun fetchAndApplyRemoteSettings() = fetchAndApplyRemoteSettings(trackingGeneration)
+
+    private suspend fun fetchAndApplyRemoteSettings(generation: Long) {
         try {
             awaitInitialization()
             val user = dataStore.getUser() ?: return
             if (user.phone.isNullOrBlank()) return
             val mode = settingsFetcher(user.phone)
-            dataStore.setTraceModeFromRemote(mode)
-            if (isServiceRunning()) sendTraceModeChangedIntent()
-            logger.i(
-                "Remote trace settings applied: interval=${mode.updateInterval}s distance=${mode.distanceFilter}m accuracyFilter=${mode.accuracyFilter}m"
-            )
+            applyRemoteMode(generation, user.userId, mode)
         } catch (e: Exception) {
             logger.w("Remote settings fetch failed, keeping current mode", e)
         }
@@ -415,11 +417,16 @@ class LocTraceManager private constructor(private val context: Context) {
 
     private fun startLocationService() {
         try {
-            val intent = Intent(context, LocTraceForegroundService::class.java)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            LocTraceForegroundService.startup.requestStart {
+                val intent = Intent(context, LocTraceForegroundService::class.java).apply {
+                    action = LocTraceForegroundService.ACTION_START_TRACKING
+                }
+                val component = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                checkNotNull(component) { "Location service could not be started" }
             }
         } catch (e: IllegalStateException) {
             logger.e("Cannot start foreground service from background", e)
@@ -451,7 +458,9 @@ class LocTraceManager private constructor(private val context: Context) {
     }
 
     private fun stopLocationService() {
-        context.stopService(Intent(context, LocTraceForegroundService::class.java))
+        LocTraceForegroundService.startup.requestStop {
+            context.stopService(Intent(context, LocTraceForegroundService::class.java))
+        }
     }
 
     private fun isServiceRunning(): Boolean {
@@ -474,6 +483,7 @@ class LocTraceManager private constructor(private val context: Context) {
         SystemSettingsManager.requestBatteryOptimizationSetting(context)
     }
 
+    @Synchronized
     fun refreshTracking() {
         val isTracking = dataStore.isSdkTracking()
         val isRunning = isServiceRunning()
