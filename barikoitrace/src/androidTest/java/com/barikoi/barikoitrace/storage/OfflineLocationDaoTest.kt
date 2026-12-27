@@ -1,6 +1,7 @@
 package com.barikoi.barikoitrace.storage
 
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
@@ -30,6 +31,12 @@ class OfflineLocationDaoTest {
         db.close()
     }
 
+    private suspend fun insertLocations(count: Int) = db.withTransaction {
+        for (i in 1..count) {
+            dao.insert(OfflineLocationEntity(json = """{"id":$i}"""))
+        }
+    }
+
     @Test
     fun insert_storesRecordAndCountReflectsIt() = runBlocking {
         dao.insert(OfflineLocationEntity(json = """{"lat":1.0}"""))
@@ -44,9 +51,7 @@ class OfflineLocationDaoTest {
 
     @Test
     fun getBatch_returnsUpTo100RecordsOrderedByIdAsc() = runBlocking {
-        for (i in 1..150) {
-            dao.insert(OfflineLocationEntity(json = """{"id":$i}"""))
-        }
+        insertLocations(150)
         val batch = dao.getBatch()
         assertThat(batch).hasSize(100)
         // Verify ASC ordering: first record should have id=1 (first inserted)
@@ -55,9 +60,7 @@ class OfflineLocationDaoTest {
 
     @Test
     fun deleteBatch_removesExactly100Records() = runBlocking {
-        for (i in 1..250) {
-            dao.insert(OfflineLocationEntity(json = """{"id":$i}"""))
-        }
+        insertLocations(250)
         assertThat(dao.getCount()).isEqualTo(250)
 
         val deleted = dao.deleteBatch()
@@ -67,9 +70,7 @@ class OfflineLocationDaoTest {
 
     @Test
     fun deleteBatch_afterGetBatch_removesCorrectBatch() = runBlocking {
-        for (i in 1..250) {
-            dao.insert(OfflineLocationEntity(json = """{"id":$i}"""))
-        }
+        insertLocations(250)
 
         val firstBatch = dao.getBatch()
         assertThat(firstBatch).hasSize(100)
@@ -85,9 +86,7 @@ class OfflineLocationDaoTest {
 
     @Test
     fun deleteBatch_whenFewerThan100_deletesAll() = runBlocking {
-        for (i in 1..50) {
-            dao.insert(OfflineLocationEntity(json = """{"id":$i}"""))
-        }
+        insertLocations(50)
         dao.deleteBatch()
         assertThat(dao.getCount()).isEqualTo(0)
     }
