@@ -6,19 +6,18 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
-import com.barikoi.barikoitrace.util.TraceLogger
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.barikoi.barikoitrace.R
+import com.barikoi.barikoitrace.api.locationPayload
 import com.barikoi.barikoitrace.location.LocationEngine
 import com.barikoi.barikoitrace.storage.OfflineLocationDb
 import com.barikoi.barikoitrace.storage.OfflineLocationEntity
 import com.barikoi.barikoitrace.storage.TraceDataStore
-import com.barikoi.barikoitrace.util.DateTimeUtils
-import com.google.gson.JsonObject
+import com.barikoi.barikoitrace.util.TraceLogger
 
 class LocTraceDataService(
     context: Context,
@@ -43,19 +42,7 @@ class LocTraceDataService(
             val db = OfflineLocationDb.getInstance(applicationContext)
             if (!dataStore.isOfflineTracking()) return Result.success()
             val tripId = dataStore.getLocalTripId()
-            val json = JsonObject().apply {
-                addProperty("latitude", location.latitude)
-                addProperty("longitude", location.longitude)
-                addProperty("bearing", location.bearing)
-                addProperty("altitude", location.altitude)
-                addProperty("gpx_time", DateTimeUtils.getDateTimeLocal(location.time))
-                addProperty("speed", location.speed)
-                addProperty("accuracy", location.accuracy)
-                tripId?.let {
-                    addProperty("trip_id", it)
-                    addProperty("trip_status", "active")
-                }
-            }
+            val json = locationPayload(location, dataStore.getUser(), tripId)
             if (dataStore.isOfflineTracking()) {
                 db.locationDao().insert(OfflineLocationEntity(json = json.toString()))
             }
