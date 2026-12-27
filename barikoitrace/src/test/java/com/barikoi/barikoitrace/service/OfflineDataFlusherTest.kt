@@ -43,7 +43,7 @@ class OfflineDataFlusherTest {
                 assertThat(json.get("user_id").asString).isEqualTo("original")
                 started.complete(Unit)
                 delivered.await()
-            }.flushBatch("current")
+            }.flushBatch("original")
         }
         started.await()
         assertThat(dao.getCount()).isEqualTo(1)
@@ -52,6 +52,28 @@ class OfflineDataFlusherTest {
         delivered.complete(Unit)
         assertThat(flush.await()).isTrue()
         assertThat(dao.getBatch().map { it.id }).containsExactly(newRowId)
+    }
+
+    @Test
+    fun flushNeverPublishesAnotherUsersLocation() = runBlocking {
+        val dao = db.locationDao()
+        dao.insert(OfflineLocationEntity(json = """{"user_id":"other"}"""))
+        val result = runCatching {
+            OfflineDataFlusher(dao) { throw AssertionError("wrong MQTT topic") }.flush("current")
+        }
+        assertThat(result.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+        assertThat(dao.getCount()).isEqualTo(1)
+    }
+
+    @Test
+    fun legacyUtcTimestampIsConvertedToEpochMilliseconds() = runBlocking {
+        val dao = db.locationDao()
+        dao.insert(OfflineLocationEntity(json = """{"gpx_time":"2025-01-01 00:00:00"}"""))
+        OfflineDataFlusher(dao) {
+            assertThat(it["gpx_time"].asJsonPrimitive.isNumber).isTrue()
+            assertThat(it["gpx_time"].asLong).isEqualTo(1735689600000L)
+        }.flush("current")
+        assertThat(dao.getCount()).isEqualTo(0)
     }
 
     @Test
