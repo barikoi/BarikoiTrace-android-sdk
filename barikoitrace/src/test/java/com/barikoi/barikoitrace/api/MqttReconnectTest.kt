@@ -72,6 +72,29 @@ class MqttReconnectTest {
                 (validated && firstArg<Int>() == NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }
     }
+    @Test fun queueUploaderDoesNotAnnounceTrackingPresence() {
+        manager.reportPresence = false
+        behavior = { clientConnected = true; it.onSuccess(null) }
+        start()
+        shadowOf(Looper.getMainLooper()).idleFor(30, TimeUnit.SECONDS)
+        manager.destroy()
+        verify { client.connect(match<MqttConnectOptions> { it.willMessage == null && it.isCleanSession }, any(), any()) }
+        verify(exactly = 0) { client.publish(any(), any<org.eclipse.paho.client.mqttv3.MqttMessage>(), any(), any()) }
+    }
+
+    @Test fun retainedPresenceSurroundsNonRetainedHeartbeats() {
+        behavior = { clientConnected = true; it.onSuccess(null) }
+        start()
+        shadowOf(Looper.getMainLooper()).idleFor(25, TimeUnit.SECONDS)
+        manager.destroy()
+        verifyOrder {
+            client.publish("device/u1/status", match<org.eclipse.paho.client.mqttv3.MqttMessage> { it.isRetained && it.qos == 1 && it.toString() == "online" }, any(), any())
+            client.publish("device/u1/status", match<org.eclipse.paho.client.mqttv3.MqttMessage> { !it.isRetained && it.qos == 0 && it.toString() == "online" }, any(), any())
+            client.publish("device/u1/status", match<org.eclipse.paho.client.mqttv3.MqttMessage> { it.isRetained && it.qos == 1 && it.toString() == "offline" }, any(), any())
+            client.disconnect(any<Long>(), any(), any())
+        }
+    }
+
     @Test fun retriesContinueForThirtyMinutesAndEventuallyConnect() {
         behavior = { it.onFailure(null, IOException("offline")) }
         start()
