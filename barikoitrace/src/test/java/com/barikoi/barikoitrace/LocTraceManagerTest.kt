@@ -565,6 +565,82 @@ class LocTraceManagerTest {
     // --- User switch & logout ---
 
     @Test
+    fun initializeWithEndpoints_immediateAuthenticationUsesSavedUrls() = runBlocking {
+        manager.serviceRunningChecker = { false }
+        dataStore.stopSdkTracking()
+        dataStore.clearUser()
+        seedOfflineRows()
+        manager.authenticator = { _, _, phone ->
+            assertThat(dataStore.getBaseUrl()).isEqualTo("https://new.example/api/v1/")
+            assertThat(dataStore.getMqttUrl()).isEqualTo("tcp://broker.example:1883")
+            assertThat(dataStore.getApiKey()).isEqualTo("new-key")
+            TraceUser(userId = "u1", phone = phone)
+        }
+        mockkObject(NetworkChecker) {
+            every { NetworkChecker.isNetworkAvailable(any()) } returns true
+            BarikoiTrace.initialize(
+                ApplicationProvider.getApplicationContext(), "new-key",
+                baseUrl = "https://new.example/api/v1", mqttUrl = "tcp://broker.example:1883"
+            )
+            val user = BarikoiTrace.setOrCreateUser("Test", null, "01700000000")
+            assertThat(user.userId).isEqualTo("u1")
+        }
+    }
+
+    @Test
+    fun initializeWithEndpoints_restoresTrackingWhenSavedUrlsMatch() = runBlocking {
+        dataStore.setBaseUrl("https://saved.example/api/")
+        dataStore.setMqttUrl("tcp://saved.example:1883")
+        dataStore.setUser(TraceUser(userId = "original", phone = "01700000000"))
+        dataStore.setTraceMode(TraceMode.ACTIVE)
+        dataStore.setLocalTripId("ongoing-trip")
+        dataStore.setSdkTracking(true)
+        manager.initialize("key", "https://saved.example/api", "tcp://saved.example:1883")
+        manager.awaitInitialization()
+        assertThat(dataStore.getUserId()).isEqualTo("original")
+        assertThat(dataStore.getLocalTripId()).isEqualTo("ongoing-trip")
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        assertThat(Shadows.shadowOf(app).nextStartedService?.component?.className)
+            .isEqualTo(LocTraceForegroundService::class.java.name)
+        dataStore.stopSdkTracking()
+        dataStore.clearLocalTrip()
+    }
+
+    @Test
+    fun initializeWithEndpoints_rejectsChangesDuringTrackingBeforeReplacingKey() = runBlocking {
+        dataStore.setApiKey("old-key")
+        dataStore.setBaseUrl("https://saved.example/api/")
+        dataStore.setSdkTracking(true)
+        manager.initialize("new-key", "https://new.example/api", "tcp://new.example:1883")
+        val failure = runCatching { manager.awaitInitialization() }.exceptionOrNull()
+        assertThat(failure).isInstanceOf(IllegalStateException::class.java)
+        assertThat(dataStore.getApiKey()).isEqualTo("old-key")
+        assertThat(dataStore.getBaseUrl()).isEqualTo("https://saved.example/api/")
+        assertThat(dataStore.isSdkTracking()).isTrue()
+
+        dataStore.stopSdkTracking()
+        manager.initialize("old-key")
+        manager.awaitInitialization()
+    }
+
+    @Test
+    fun initializeWithEndpoints_invalidBrokerFailsWithoutChangingBaseOrKey() = runBlocking {
+        dataStore.setApiKey("old-key")
+        dataStore.setBaseUrl("https://saved.example/api/")
+        manager.initialize("new-key", "https://new.example/api", "invalid")
+        val failure = runCatching { manager.awaitInitialization() }.exceptionOrNull()
+        assertThat(failure).isInstanceOf(IllegalArgumentException::class.java)
+        assertThat(dataStore.getApiKey()).isEqualTo("old-key")
+        assertThat(dataStore.getBaseUrl()).isEqualTo("https://saved.example/api/")
+
+        dataStore.stopSdkTracking()
+        manager.serviceRunningChecker = { false }
+        manager.initialize("new-key", "https://saved.example/api/", "tcp://saved.example:1883")
+        manager.awaitInitialization()
+        assertThat(dataStore.getApiKey()).isEqualTo("new-key")
+    }
+
+    @Test
     fun configureEndpoints_validatesBothBeforeChangingUserOrConfiguration() = runBlocking {
         manager.serviceRunningChecker = { false }
         dataStore.setSdkTracking(false)

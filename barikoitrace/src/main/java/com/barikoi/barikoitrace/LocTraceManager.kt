@@ -76,13 +76,22 @@ class LocTraceManager private constructor(private val context: Context) {
 
     // --- Init ---
 
-    fun initialize(apiKey: String) {
+    fun initialize(apiKey: String) = enqueueInitialization {
+        initializeInternal(apiKey)
+    }
+
+    fun initialize(apiKey: String, baseUrl: String, mqttUrl: String) = enqueueInitialization {
+        applyEndpoints(baseUrl, mqttUrl)
+        initializeInternal(apiKey)
+    }
+
+    private fun enqueueInitialization(initialize: suspend () -> Unit) {
         synchronized(initializationLock) {
             val previous = initialization
             val pending = scope.async(start = CoroutineStart.LAZY) {
                 // Serialize repeated initialization; a new attempt can recover from a failed one.
                 previous?.join()
-                initializeInternal(apiKey)
+                initialize()
             }
             initialization = pending
             pending.start()
@@ -111,6 +120,12 @@ class LocTraceManager private constructor(private val context: Context) {
 
     /** Validates both endpoints before mutation and returns after configuration is saved. */
     suspend fun configureEndpoints(baseUrl: String, mqttUrl: String) {
+        awaitInitialization()
+        withContext(Dispatchers.IO) { applyEndpoints(baseUrl, mqttUrl) }
+    }
+
+    // Called from initialization itself, so this path must never await initialization.
+    private suspend fun applyEndpoints(baseUrl: String, mqttUrl: String) {
         val base = baseUrl.trim().toHttpUrlOrNull()
         require(base != null && base.username.isEmpty() && base.password.isEmpty() &&
             base.query == null && base.fragment == null) { "Invalid REST base URL" }
@@ -119,22 +134,26 @@ class LocTraceManager private constructor(private val context: Context) {
             !mqtt.host.isNullOrBlank() && mqtt.userInfo == null && mqtt.query == null &&
             mqtt.fragment == null && (mqtt.port == -1 || mqtt.port in 1..65535) &&
             (mqtt.scheme in setOf("ws", "wss") || mqtt.path.isNullOrEmpty())) { "Invalid MQTT URL" }
-        awaitInitialization()
-        withContext(Dispatchers.IO) {
-            endpointMutex.withLock {
-                check(!serviceRunningChecker() && !dataStore.isSdkTracking()) { "Stop tracking before changing endpoints" }
-                val normalizedBase = base.toString().trimEnd('/') + "/"
-                val baseChanged = normalizedBase != (dataStore.getBaseUrl() ?: ApiRoutes.BASE_URL)
-                if (baseChanged) {
-                    check(offlineDb.locationDao().getCount() == 0) { "Upload or clear pending locations before changing the REST endpoint" }
-                    apiClient.setBaseUrl(normalizedBase)
-                    dataStore.setBaseUrl(normalizedBase)
-                    dataStore.clearUser()
-                    dataStore.stopSdkTracking()
-                    dataStore.clearLocalTrip()
-                }
-                dataStore.setMqttUrl(mqtt.toString())
+        val normalizedBase = base.toString().trimEnd('/') + "/"
+        endpointMutex.withLock {
+            val baseChanged = normalizedBase != (dataStore.getBaseUrl() ?: ApiRoutes.BASE_URL)
+            val mqttChanged = mqtt.toString() != (dataStore.getMqttUrl() ?: ApiRoutes.MQTT_URL)
+            if (!baseChanged && !mqttChanged) return@withLock
+
+            check(!serviceRunningChecker() && !dataStore.isSdkTracking()) {
+                "Stop tracking before changing endpoints"
             }
+            if (baseChanged) {
+                check(offlineDb.locationDao().getCount() == 0) {
+                    "Upload or clear pending locations before changing the REST endpoint"
+                }
+                apiClient.setBaseUrl(normalizedBase)
+                dataStore.setBaseUrl(normalizedBase)
+                dataStore.clearUser()
+                dataStore.stopSdkTracking()
+                dataStore.clearLocalTrip()
+            }
+            if (mqttChanged) dataStore.setMqttUrl(mqtt.toString())
         }
     }
 

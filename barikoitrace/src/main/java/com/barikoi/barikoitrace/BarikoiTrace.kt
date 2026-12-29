@@ -47,6 +47,18 @@ object BarikoiTrace {
         getInstance().initialize(apiKey)
     }
 
+    /**
+     * Applies both endpoints before authentication or automatic tracking recovery.
+     * Reusing the saved URLs preserves an active session. To change them, stop
+     * tracking first and drain pending locations before changing the REST URL.
+     * [awaitReady] and [setOrCreateUser] propagate initialization failures.
+     */
+    @JvmStatic
+    fun initialize(context: Context, apiKey: String, baseUrl: String, mqttUrl: String) {
+        manager = LocTraceManager.getInstance(context)
+        getInstance().initialize(apiKey, baseUrl, mqttUrl)
+    }
+
     @JvmStatic
     suspend fun awaitReady() = getInstance().awaitInitialization()
 
